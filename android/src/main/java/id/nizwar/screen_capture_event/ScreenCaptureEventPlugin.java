@@ -17,11 +17,13 @@ import androidx.core.content.ContextCompat;
 
 import java.io.File;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Timer;
 import java.util.TimerTask;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.activity.ActivityAware;
@@ -41,7 +43,10 @@ public class ScreenCaptureEventPlugin implements FlutterPlugin, MethodCallHandle
     private MethodChannel channel;
     private FileObserver fileObserver;
     private Timer timeout = new Timer();
-    private final Map<String, FileObserver> watchModifier = new HashMap<>();
+    private final Map<String, FileObserver> watchModifier = new ConcurrentHashMap<>();
+    // Listing the screenshot/recording folders can take seconds when they hold many files.
+    // All of that work, and every change to watchModifier, runs here in order, never on the main thread.
+    private final ExecutorService scanExecutor = Executors.newSingleThreadExecutor();
     private ActivityPluginBinding activityPluginBinding;
     private Handler handler;
     private boolean screenRecording = false;
@@ -150,24 +155,29 @@ public class ScreenCaptureEventPlugin implements FlutterPlugin, MethodCallHandle
                 break;
             case "dispose":
                 if (fileObserver != null) fileObserver.stopWatching();
-                for (Map.Entry<String, FileObserver> stringObjectEntry : watchModifier.entrySet()) {
-                    stringObjectEntry.getValue().stopWatching();
-                }
-                watchModifier.clear();
+                scanExecutor.execute(this::stopRecordObservers);
                 break;
             default:
         }
     }
 
     private void stopAllRecordWatcher() {
-        for (Map.Entry<String, FileObserver> stringObjectEntry : watchModifier.entrySet()) {
-            stringObjectEntry.getValue().stopWatching();
-        }
-        watchModifier.clear();
+        scanExecutor.execute(this::stopRecordObservers);
         setScreenRecordStatus(false);
     }
 
+    private void stopRecordObservers() {
+        for (FileObserver observer : watchModifier.values()) {
+            observer.stopWatching();
+        }
+        watchModifier.clear();
+    }
+
     private void updateScreenRecordStatus() {
+        scanExecutor.execute(this::scanForScreenRecording);
+    }
+
+    private void scanForScreenRecording() {
         List<String> paths = new ArrayList<>();
         for (Path path : Path.values()) {
             paths.add(path.getPath());
@@ -257,8 +267,8 @@ public class ScreenCaptureEventPlugin implements FlutterPlugin, MethodCallHandle
     }
     public static File getLastModified(String directoryFilePath) {
         File directory = new File(directoryFilePath);
-        if (directory.listFiles() == null) return null;
         File[] files = directory.listFiles(File::isFile);
+        if (files == null) return null;
         long lastModifiedTime = Long.MIN_VALUE;
         File chosenFile = null;
 
